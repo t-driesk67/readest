@@ -1,0 +1,14 @@
+commit: aa51764f516427dbba8df83f5e78058e6444b168
+build: failure
+package: failure
+run: https://github.com/t-driesk67/readest/actions/runs/50460231945
+----
+3:failed to parse plist from /Users/runner/work/readest/readest/apps/readest-app/src-tauri/gen/apple/Readest_iOS/Info.plist: Io(Os { code: 2, kind: NotFound, message: "No such file or directory" })
+4:       Error failed to parse plist from /Users/runner/work/readest/readest/apps/readest-app/src-tauri/gen/apple/Readest_iOS/Info.plist: Io(Os { code: 2, kind: NotFound, message: "No such file or directory" })
+5:[ELIFECYCLE] Command failed with exit code 1.
+---- tail
+$ node scripts/tauri.mjs ios build --ci --config '{"bundle":{"iOS":{"developmentTeam":null}},"build":{"beforeBuildCommand":"pnpm build"}}'
+        Warn No code signing certificates found. You must add one and set the certificate development team ID on the `bundle > iOS > developmentTeam` config value or the `APPLE_DEVELOPMENT_TEAM` environment variable. To list the available certificates, run `tauri info`.
+failed to parse plist from /Users/runner/work/readest/readest/apps/readest-app/src-tauri/gen/apple/Readest_iOS/Info.plist: Io(Os { code: 2, kind: NotFound, message: "No such file or directory" })
+       Error failed to parse plist from /Users/runner/work/readest/readest/apps/readest-app/src-tauri/gen/apple/Readest_iOS/Info.plist: Io(Os { code: 2, kind: NotFound, message: "No such file or directory" })
+[ELIFECYCLE] Command failed with exit code 1.
