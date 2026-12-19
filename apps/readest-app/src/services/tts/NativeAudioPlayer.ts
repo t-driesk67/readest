@@ -37,11 +37,20 @@ interface NativePlayerSession {
   onEvent: (event: WebAudioPlayerEvent) => void;
   scheduled: number;
   currentIndex: number;
+  // Each enqueued utterance's duration (seconds), by index, once known.
+  durations: Map<number, number>;
   waiters: Array<(ready: boolean) => void>;
 }
 
-// Unplayed utterances buffered natively ahead of the playhead.
-const MAX_PENDING = 3;
+// Unplayed audio buffered natively ahead of the playhead. Edge synthesizes one
+// sentence per WebSocket, in turn, so three short sentences (a few seconds)
+// could drain during one slow handshake or retry and stall playback. Buffer by
+// time instead, like WebAudioPlayer's MAX_AHEAD_SEC: always at least
+// MIN_PENDING utterances, then up to MAX_AHEAD_SEC of audio, never more than
+// MAX_PENDING items (each is a temp file and an AVPlayerItem).
+const MIN_PENDING = 3;
+const MAX_PENDING = 24;
+const MAX_AHEAD_SEC = 60;
 // Cache refresh cadence for the media clock; getPlaybackPosition extrapolates
 // between polls, so word highlighting stays smooth at rAF granularity.
 const POLL_INTERVAL_MS = 250;
@@ -99,6 +108,7 @@ export class NativeAudioPlayer implements TTSAudioPlayer {
       onEvent,
       scheduled: 0,
       currentIndex: -1,
+      durations: new Map(),
       waiters: [],
     };
     this.#session = session;
@@ -131,7 +141,22 @@ export class NativeAudioPlayer implements TTSAudioPlayer {
         gapMs: opts.gapSec * 1000,
       },
     });
-    return (res.durationMs ?? 0) / 1000;
+    const durationSec = (res.durationMs ?? 0) / 1000;
+    if (this.#session === session) session.durations.set(index, durationSec);
+    return durationSec;
+  }
+
+  // Whether the player can take another utterance: few are queued, or the
+  // queued audio still runs short of MAX_AHEAD_SEC.
+  #hasRoom(session: NativePlayerSession): boolean {
+    const pending = session.scheduled - (session.currentIndex + 1);
+    if (pending < MIN_PENDING) return true;
+    if (pending >= MAX_PENDING) return false;
+    let aheadSec = 0;
+    for (const [index, sec] of session.durations) {
+      if (index > session.currentIndex) aheadSec += sec;
+    }
+    return aheadSec < MAX_AHEAD_SEC;
   }
 
   endSession(generation: number): void {
@@ -160,7 +185,7 @@ export class NativeAudioPlayer implements TTSAudioPlayer {
   async waitUntilReady(generation: number): Promise<boolean> {
     const session = this.#session;
     if (!session || session.generation !== generation) return false;
-    if (session.scheduled - (session.currentIndex + 1) < MAX_PENDING) return true;
+    if (this.#hasRoom(session)) return true;
     return new Promise((resolve) => session.waiters.push(resolve));
   }
 
@@ -230,7 +255,10 @@ export class NativeAudioPlayer implements TTSAudioPlayer {
       // extrapolating from here would light a word early, then step back.
       this.#cache = { index: event.index, mediaSec: 0, playing: false, at: performance.now() };
       void this.#poll();
-      if (session.scheduled - (session.currentIndex + 1) < MAX_PENDING) {
+      for (const index of session.durations.keys()) {
+        if (index < event.index) session.durations.delete(index);
+      }
+      if (this.#hasRoom(session)) {
         const waiters = session.waiters;
         session.waiters = [];
         for (const waiter of waiters) waiter(true);

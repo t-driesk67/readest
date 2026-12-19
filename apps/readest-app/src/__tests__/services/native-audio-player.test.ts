@@ -121,10 +121,10 @@ describe('NativeAudioPlayer', () => {
   test('backpressure blocks past the pending budget and releases on chunk-start', async () => {
     const events: WebAudioPlayerEvent[] = [];
     const { player, generation } = await startedPlayer(events);
-    for (let i = 0; i < 3; i++) {
+    // 24 utterances of 2.5 s: 60 s ahead, the time budget is exhausted.
+    for (let i = 0; i < 24; i++) {
       await player.scheduleRawChunk(generation, i, new ArrayBuffer(4), { gapSec: 0 });
     }
-    // 3 scheduled, none started: the budget (3) is exhausted.
     let ready: boolean | null = null;
     void player.waitUntilReady(generation).then((r) => {
       ready = r;
@@ -137,10 +137,22 @@ describe('NativeAudioPlayer', () => {
     await player.shutdown();
   });
 
+  test('a few short utterances do not fill the buffer', async () => {
+    const events: WebAudioPlayerEvent[] = [];
+    const { player, generation } = await startedPlayer(events);
+    // 3 utterances of 2.5 s are 7.5 s of audio: one slow Edge request could
+    // drain them, so the player keeps asking for more.
+    for (let i = 0; i < 3; i++) {
+      await player.scheduleRawChunk(generation, i, new ArrayBuffer(4), { gapSec: 0 });
+    }
+    await expect(player.waitUntilReady(generation)).resolves.toBe(true);
+    await player.shutdown();
+  });
+
   test('abort resolves pending waiters false and aborts natively', async () => {
     const events: WebAudioPlayerEvent[] = [];
     const { player, generation } = await startedPlayer(events);
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < 24; i++) {
       await player.scheduleRawChunk(generation, i, new ArrayBuffer(4), { gapSec: 0 });
     }
     const pending = player.waitUntilReady(generation);
