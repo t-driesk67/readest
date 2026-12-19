@@ -58,6 +58,12 @@ const PREFETCH_AHEAD_MARKS = 32;
 const PREFETCH_AHEAD_SEC = 180;
 const PRELOAD_AHEAD_SEC = 60;
 const MAX_PREPARED_CHUNKS = 8;
+// Providers without a prefetch window (Edge) synthesize one sentence per
+// request. Asking for the next few while the current one plays keeps a slow
+// request from stalling playback: the scheduler's own request for each one
+// later joins the in-flight request (Edge's and the cache's dedup), or hits
+// the cache.
+const WARM_AHEAD_MARKS = 3;
 
 interface PreparedChunk {
   buffer: TTSAudioBuffer;
@@ -345,6 +351,20 @@ export class BufferedTTSClient implements TTSClient {
     return reqs;
   }
 
+  // Start synthesizing the next WARM_AHEAD_MARKS marks without waiting for
+  // them. Failures are left to the scheduler, which retries when it reaches
+  // the mark.
+  #warmAhead(marks: TTSMark[], from: number, signal: AbortSignal): void {
+    const ahead = marks.slice(from, from + WARM_AHEAD_MARKS);
+    void (async () => {
+      for (const req of await this.#requestsFor(ahead)) {
+        if (signal.aborted) return;
+        if (!req.voice || !req.text.trim()) continue;
+        this.provider.synthesize(req, signal).catch(() => {});
+      }
+    })().catch(() => {});
+  }
+
   // The marks from `from` within `horizonSec` of estimated audio (at least the
   // first, at most PREFETCH_AHEAD_MARKS).
   async #marksAhead(marks: TTSMark[], from: number, horizonSec: number): Promise<TTSMark[]> {
@@ -457,6 +477,7 @@ export class BufferedTTSClient implements TTSClient {
       for (const [index, mark] of marks.entries()) {
         if (signal.aborted || this.#activeGeneration !== generation) return;
         await this.#prefetchAhead(marks, index, signal);
+        if (!this.provider.prefetch) this.#warmAhead(marks, index + 1, signal);
         // Voices resolve per mark: mixed-language sections speak (and record
         // durations under) the voice actually used for each sentence.
         const voiceId = await this.getVoiceIdFromLang(mark.language);
