@@ -1,0 +1,139 @@
+# Personal sideload build: an unsigned Readest.ipa for SideStore, which signs
+# it with a free Apple ID on the phone. Runs on the `sideload` branch only.
+# Publishes the IPA to the `sideload-latest` release and the build log to the
+# `ci-logs` branch.
+name: ios-sideload
+
+on:
+  push:
+    branches: [sideload]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ios-sideload
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: initialize git submodules
+        run: git submodule update --init --recursive
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: install node dependencies
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter @readest/readest-app setup-vendors
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/readest-app/src-tauri
+
+      - name: prepare an unsigned build
+        working-directory: apps/readest-app
+        run: |
+          echo "NEXT_PUBLIC_APP_PLATFORM=tauri" > .env.local
+          python3 - <<'PY'
+          import re, pathlib
+          apple = pathlib.Path('src-tauri/gen/apple')
+          # Free Apple IDs cannot sign CarPlay, iCloud, app groups, Sign in
+          # with Apple or associated domains.
+          (apple / 'Readest_iOS/Readest_iOS.entitlements').write_text(
+              '<?xml version="1.0" encoding="UTF-8"?>\n'
+              '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+              '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+              '<plist version="1.0">\n<dict/>\n</plist>\n')
+          pbx = apple / 'Readest.xcodeproj/project.pbxproj'
+          s = pbx.read_text()
+          s = s.replace('DEVELOPMENT_TEAM = J5W48D69VR;',
+                        'DEVELOPMENT_TEAM = ""; CODE_SIGNING_ALLOWED = NO; '
+                        'CODE_SIGNING_REQUIRED = NO; CODE_SIGN_IDENTITY = "";')
+          pbx.write_text(s)
+          yml = apple / 'project.yml'
+          s = yml.read_text()
+          s = re.sub(r'^(\s*)DEVELOPMENT_TEAM: J5W48D69VR$',
+                     lambda m: (f'{m[1]}DEVELOPMENT_TEAM: ""\n'
+                                f'{m[1]}CODE_SIGNING_ALLOWED: "NO"\n'
+                                f'{m[1]}CODE_SIGNING_REQUIRED: "NO"\n'
+                                f'{m[1]}CODE_SIGN_IDENTITY: ""'),
+                     s, flags=re.M)
+          yml.write_text(s)
+          PY
+
+      - name: build
+        id: build
+        continue-on-error: true
+        working-directory: apps/readest-app
+        run: |
+          set -o pipefail
+          pnpm exec dotenv -e .env.tauri -- pnpm tauri ios build --ci \
+            --config '{"bundle":{"iOS":{"developmentTeam":null}},"build":{"beforeBuildCommand":"pnpm build"}}' \
+            2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+      # The archive builds unsigned; the export step that needs signing may
+      # fail. Package the archived app as an IPA ourselves.
+      - name: package IPA
+        id: package
+        run: |
+          set -euo pipefail
+          apple=apps/readest-app/src-tauri/gen/apple
+          app=$(find "$apple" ~/Library/Developer/Xcode/DerivedData -path '*Products/Applications/*.app' -maxdepth 8 -type d 2>/dev/null | head -1)
+          if [ -z "$app" ]; then
+            app=$(find "$apple" ~/Library/Developer/Xcode/DerivedData -path '*Release-iphoneos/*.app' -maxdepth 8 -type d 2>/dev/null | head -1)
+          fi
+          echo "app bundle: ${app:-none}" | tee -a build.log
+          [ -n "$app" ]
+          rm -rf Payload && mkdir Payload
+          cp -R "$app" Payload/
+          rm -rf Payload/*.app/PlugIns Payload/*.app/Extensions
+          zip -qry Readest-sideload.ipa Payload
+          ls -lh Readest-sideload.ipa | tee -a build.log
+
+      - name: publish release
+        if: steps.package.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete sideload-latest -y --cleanup-tag || true
+          gh release create sideload-latest Readest-sideload.ipa --prerelease \
+            --target "$GITHUB_SHA" --title "Readest sideload build" \
+            --notes "Unsigned build of ${GITHUB_SHA::7} for SideStore."
+
+      - name: publish build log
+        if: always()
+        run: |
+          set -e
+          {
+            echo "commit: $GITHUB_SHA"
+            echo "build: ${{ steps.build.outcome }}"
+            echo "package: ${{ steps.package.outcome }}"
+            echo "run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "----"
+            grep -n -i -E "error|warning: .*(sign|entitle)|failed" build.log | head -150 || true
+            echo "---- tail"
+            tail -n 250 build.log || true
+          } > summary.txt
+          dir=$(mktemp -d)
+          cp summary.txt "$dir/ios-build.log"
+          cd "$dir"
+          git init -q -b ci-logs
+          git config user.name "ci" && git config user.email "ci@localhost"
+          git add ios-build.log && git commit -qm "ios build log $GITHUB_SHA"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/$GITHUB_REPOSITORY" ci-logs
